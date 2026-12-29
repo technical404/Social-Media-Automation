@@ -602,6 +602,219 @@ def select_wordpress_site(conn, token: str, site_id: str) -> tuple[int, str]:
     )
 
 
+# A Facebook authorization exposes the user's Pages. The callback page shows them
+# with a one-time link; Page tokens stay on this PC in the encrypted store and
+# are never rendered or written to SQLite.
+_PAGE_SELECTIONS: dict[str, dict] = {}
+_page_selection_lock = threading.Lock()
+
+
+def _facebook_pages(access_token: str) -> list[dict]:
+    """Return the Facebook Pages this user can publish to, with Page tokens."""
+    query = urllib.parse.urlencode({"fields": "id,name,username,access_token", "limit": "100"})
+    headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json", "User-Agent": USER_AGENT}
+    data = _request_json(f"{META_GRAPH}/me/accounts?{query}", headers=headers)
+    if data.get("error"):
+        err = data.get("error") if isinstance(data.get("error"), dict) else {}
+        raise OAuthError(str(err.get("message") or "Facebook refused the Page list request."))
+    pages = []
+    for item in data.get("data") if isinstance(data.get("data"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        page_id = str(item.get("id") or "").strip()
+        page_token = str(item.get("access_token") or "").strip()
+        if not page_id or not page_token:
+            continue
+        pages.append(
+            {
+                "page_id": page_id,
+                "name": str(item.get("name") or ""),
+                "username": str(item.get("username") or ""),
+                "access_token": page_token,
+            }
+        )
+    return pages
+
+
+def _remember_facebook_pages(connection_id: str, pages: list[dict], user_token: dict) -> str:
+    token = pysecrets.token_urlsafe(32)
+    now = time.time()
+    with _page_selection_lock:
+        for key, entry in list(_PAGE_SELECTIONS.items()):
+            if now - entry["created_at"] > STATE_TTL_SECONDS:
+                del _PAGE_SELECTIONS[key]
+        _PAGE_SELECTIONS[token] = {
+            "connection_id": connection_id,
+            "pages": [dict(p) for p in pages],
+            "user_token": dict(user_token),
+            "created_at": now,
+        }
+    return token
+
+
+def _pop_facebook_pages(token: str) -> dict | None:
+    with _page_selection_lock:
+        entry = _PAGE_SELECTIONS.pop(token, None)
+    if not entry:
+        return None
+    if time.time() - entry["created_at"] > STATE_TTL_SECONDS:
+        return None
+    return entry
+
+
+def _facebook_page_picker(token: str, pages: list[dict]) -> str:
+    rows = []
+    safe_token = html.escape(token, quote=True)
+    for page in pages:
+        name = html.escape(str(page.get("name") or page.get("page_id") or "Facebook Page"))
+        page_id = html.escape(str(page.get("page_id") or ""), quote=True)
+        username = html.escape(str(page.get("username") or ""))
+        detail = html.escape(f"@{username}") if username else f"Page {html.escape(str(page.get('page_id') or ''))}"
+        rows.append(
+            f'<li><form method="post" action="/api/oauth/facebook/select">'
+            f'<input type="hidden" name="token" value="{safe_token}">'
+            f'<input type="hidden" name="page_id" value="{page_id}">'
+            f'<button type="submit"><strong>{name}</strong><span>{detail}</span></button></form></li>'
+        )
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choose a Facebook Page — SocialAI Studio</title>
+<style>
+  body {{ margin:0; font-family:Segoe UI,system-ui,-apple-system,sans-serif; background:#f6f7f9; color:#111827; }}
+  main {{ max-width:34rem; margin:10vh auto; padding:2rem; background:#fff; border-radius:1rem;
+          box-shadow:0 12px 40px rgba(15,23,42,.12); }}
+  h1 {{ font-size:1.35rem; margin:0 0 .4rem; }}
+  p {{ margin:0 0 1rem; color:#4b5563; line-height:1.5; }}
+  ul {{ list-style:none; margin:0; padding:0; display:grid; gap:.6rem; }}
+  form {{ margin:0; }}
+  button {{ display:flex; flex-direction:column; gap:.15rem; width:100%; padding:.9rem 1rem; border:1px solid #e5e7eb;
+       border-radius:.75rem; color:#111827; background:#fff; text-align:left; font:inherit; cursor:pointer; }}
+  button:hover {{ border-color:#2563eb; background:#eff6ff; }}
+  span {{ color:#6b7280; font-size:.85rem; }}
+</style></head>
+<body><main>
+  <h1>Choose a Facebook Page</h1>
+  <p>This authorization can publish to more than one Page. Pick the Page for this client. The choice works once and expires in 10 minutes.</p>
+  <ul>{''.join(rows)}</ul>
+</main></body></html>"""
+
+
+def _finish_facebook_page(conn, connection_id: str, token: dict, page: dict) -> None:
+    page_token = {
+        **token,
+        "access_token": str(page["access_token"]),
+        "user_access_token": str(token.get("access_token") or ""),
+        "refresh_token": "",
+        "expires_at": None,
+        "page_id": str(page["page_id"]),
+        "page_name": str(page.get("name") or ""),
+        "page_username": str(page.get("username") or ""),
+    }
+    _save_token(connection_id, page_token)
+    _mark_connected(
+        conn,
+        connection_id,
+        "facebook",
+        page_token,
+        {
+            "external_id": str(page["page_id"]),
+            "display_name": str(page.get("name") or ""),
+            "handle": str(page.get("username") or ""),
+        },
+    )
+
+
+def _finish_facebook_connect(conn, connection_id: str, token: dict) -> tuple[int, str]:
+    _save_token(connection_id, token)
+    try:
+        pages = _facebook_pages(token["access_token"])
+    except OAuthError as e:
+        _mark_error(conn, connection_id, str(e))
+        return 400, _page(False, "Could not read your Facebook Pages", str(e))
+    except Exception:  # noqa: BLE001 - never expose raw provider details
+        message = "Facebook did not return your Pages. Try connecting again."
+        _mark_error(conn, connection_id, message)
+        return 400, _page(False, "Could not read your Facebook Pages", message)
+    if not pages:
+        message = "No Facebook Page was found for this account. You need a Page you can publish to, then connect again."
+        _mark_error(conn, connection_id, message)
+        return 400, _page(False, "No Facebook Page found", message)
+    if len(pages) == 1:
+        page = pages[0]
+        _finish_facebook_page(conn, connection_id, token, page)
+        name = html.escape(str(page.get("name") or page.get("page_id") or ""))
+        return 200, _page(
+            True,
+            "Facebook Page connected",
+            f"{name} is ready for this client. You can close this tab and return to Social AI Studio.",
+        )
+    selection_token = _remember_facebook_pages(connection_id, pages, token)
+    _mark_error(conn, connection_id, "Choose a Facebook Page to finish connecting this client.")
+    return 200, _facebook_page_picker(selection_token, pages)
+
+
+def select_facebook_page(conn, token: str, page_id: str) -> tuple[int, str]:
+    """Consume a one-time Page-selection link and finish the connection."""
+    entry = _pop_facebook_pages(str(token or ""))
+    if not entry:
+        return 400, _page(
+            False,
+            "This Page-selection link has expired",
+            "Return to Social AI Studio, open the client, and connect Facebook again.",
+        )
+    connection_id = str(entry["connection_id"])
+    page = next((p for p in entry["pages"] if str(p.get("page_id")) == str(page_id)), None)
+    if not page:
+        return 400, _page(False, "Page not found", "That Page was not part of this authorization. Start again.")
+    try:
+        connection = _connection_row(conn, connection_id)
+        user_token = entry.get("user_token") or _load_token(connection_id)
+        if str(connection.get("platform") or "") != "facebook":
+            raise OAuthError("That connection is not a Facebook connection.")
+    except OAuthError as e:
+        return 400, _page(False, "Connection missing", str(e))
+    _finish_facebook_page(conn, connection_id, user_token, page)
+    name = html.escape(str(page.get("name") or page.get("page_id") or ""))
+    return 200, _page(
+        True,
+        "Facebook Page selected",
+        f"{name} is ready for this client. You can close this tab and return to Social AI Studio.",
+    )
+
+
+def _refresh_facebook(conn, connection_id: str, app: dict, current: dict) -> dict:
+    """Re-extend the long-lived user token and keep the selected Page token fresh."""
+    p = PLATFORMS["facebook"]
+    client_id = str(app.get("app_client_id") or "")
+    secret = str(app.get("client_secret") or "")
+    if not secret:
+        raise OAuthError("Meta token refresh needs the app client secret.")
+    user_token = str(current.get("user_access_token") or current.get("access_token") or "").strip()
+    if not user_token:
+        raise OAuthError("No Facebook token is stored. Reconnect the Page.")
+    renewed = _extend_facebook_token(p, client_id, secret, {**current, "access_token": user_token})
+    if not renewed.get("access_token"):
+        raise OAuthError("Meta did not return a fresh token.")
+    page_id = str(current.get("page_id") or "").strip()
+    if not page_id:
+        # Older user-level connection: keep it as-is.
+        _save_token(connection_id, renewed)
+        _mark_connected(conn, connection_id, "facebook", renewed, {})
+        return {"ok": True, "expires_at": renewed.get("expires_at")}
+    try:
+        pages = _facebook_pages(str(renewed["access_token"]))
+    except OAuthError as e:
+        _mark_error(conn, connection_id, str(e))
+        raise
+    page = next((pg for pg in pages if str(pg.get("page_id")) == page_id), None)
+    if not page:
+        message = "This Facebook Page is no longer available. Reconnect the Facebook account."
+        _mark_error(conn, connection_id, message)
+        raise OAuthError(message)
+    _finish_facebook_page(conn, connection_id, renewed, page)
+    return {"ok": True, "expires_at": None}
+
+
 # ---------- database (non-secret metadata only) ----------
 
 def _app_row(conn, app_id: str) -> dict | None:
@@ -853,6 +1066,10 @@ def complete(conn, params: dict) -> tuple[int, str]:
             # WordPress.com may expose several sites: finish the connection only
             # after a site has been selected.
             return _finish_wordpress_connect(conn, entry["connection_id"], token)
+        if platform == "facebook":
+            # Facebook publishing needs a Page, not the user profile: list the
+            # Pages and connect only after one has been selected.
+            return _finish_facebook_connect(conn, entry["connection_id"], token)
         try:
             profile = fetch_profile(platform, token["access_token"])
         except Exception:  # noqa: BLE001 - a profile lookup must not discard a real token
@@ -882,6 +1099,8 @@ def refresh(conn, connection_id: str) -> dict:
     if not app:
         raise OAuthError("The OAuth app for this platform is missing. Add it again.")
     current = _load_token(connection_id)
+    if platform == "facebook":
+        return _refresh_facebook(conn, connection_id, app, current)
     try:
         new_token = refresh_access_token(platform, app, current)
     except OAuthError as e:

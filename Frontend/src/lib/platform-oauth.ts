@@ -38,7 +38,7 @@ export const OAUTH_PLATFORMS: Record<string, OAuthPlatformInfo> = {
     requiresHttpsRedirect: false,
     docsUrl: "https://developers.facebook.com/docs/facebook-login/guides/advanced/manual-flow",
     setup:
-      "Create a Meta app with Facebook Login. Use the same app client ID and secret as Instagram if you want one consent flow.",
+      "Create a Meta app with Facebook Login and add the Pages permissions. After sign-in, pick the Facebook Page to connect (publishing uses the Page, not your personal profile). The same app client ID and secret works for Instagram too.",
   },
   linkedin: {
     platform: "linkedin",

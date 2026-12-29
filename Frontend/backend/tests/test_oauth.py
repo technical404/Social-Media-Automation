@@ -4,11 +4,14 @@ Run: python -m unittest discover -s backend/tests -v
 """
 import base64
 import hashlib
+import json
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
+import unittest.mock
+import re
 import urllib.parse
 from pathlib import Path
 
@@ -330,6 +333,176 @@ class OAuthDataTest(unittest.TestCase):
         row = conn.execute("SELECT * FROM social_connections WHERE id = ?", (connection_id,)).fetchone()
         self.assertEqual(row["status"], "not_connected")
         self.assertIn("decrypt", row["last_error"])
+
+
+class FacebookPageConnectTest(unittest.TestCase):
+    """Facebook publishing needs a Page: list Pages, then connect the chosen one."""
+
+    USER_TOKEN = {
+        "access_token": "user-token",
+        "refresh_token": "",
+        "token_type": "Bearer",
+        "scope": "pages_show_list,pages_read_engagement,pages_manage_posts",
+        "expires_at": "2030-01-01T00:00:00.000Z",
+    }
+
+    def setUp(self):
+        self.conn = make_conn()
+        oauth.save_app(
+            self.conn,
+            {
+                "platform": "facebook",
+                "client_id": None,
+                "app_client_id": "meta-app",
+                "client_secret": "meta-secret",
+                "redirect_uri": "http://127.0.0.1:8765/api/oauth/callback",
+            },
+        )
+        self.connection_id = ensure_connection(self.conn, "c1", "facebook")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def state(self) -> str:
+        url = oauth.begin(self.conn, self.connection_id)
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+
+    def row(self) -> dict:
+        return dict(
+            self.conn.execute(
+                "SELECT * FROM social_connections WHERE id = ?", (self.connection_id,)
+            ).fetchone()
+        )
+
+    def stored(self) -> dict:
+        return json.loads(secrets_store.get_key(f"oauth-token:{self.connection_id}") or "{}")
+
+    @unittest.mock.patch("backend.oauth.exchange_code", return_value=USER_TOKEN)
+    @unittest.mock.patch(
+        "backend.oauth._facebook_pages",
+        return_value=[
+            {"page_id": "101", "name": "Acme Page", "username": "acmepage", "access_token": "page-token-1"}
+        ],
+    )
+    def test_single_page_is_selected_automatically(self, _pages, _exchange):
+        code, page = oauth.complete(self.conn, {"state": self.state(), "code": "abc"})
+        self.assertEqual(code, 200)
+        self.assertIn("Acme Page", page)
+        row = self.row()
+        self.assertEqual(row["status"], "connected")
+        self.assertEqual(row["external_id"], "101")
+        self.assertEqual(row["display_name"], "Acme Page")
+        self.assertEqual(row["handle"], "acmepage")
+        # Page token is stored encrypted; SQLite only gets non-secret Page metadata.
+        self.assertNotIn("page-token-1", repr(row))
+        stored = self.stored()
+        self.assertEqual(stored["access_token"], "page-token-1")
+        self.assertEqual(stored["user_access_token"], "user-token")
+        self.assertEqual(stored["page_id"], "101")
+
+    @unittest.mock.patch("backend.oauth.exchange_code", return_value=USER_TOKEN)
+    @unittest.mock.patch(
+        "backend.oauth._facebook_pages",
+        return_value=[
+            {"page_id": "1", "name": "One", "username": "one", "access_token": "token-one"},
+            {"page_id": "2", "name": "Two", "username": "", "access_token": "token-two"},
+        ],
+    )
+    def test_several_pages_use_a_one_time_selection_token(self, _pages, _exchange):
+        code, page = oauth.complete(self.conn, {"state": self.state(), "code": "abc"})
+        self.assertEqual(code, 200)
+        self.assertIn("Choose a Facebook Page", page)
+        # Page access tokens must never appear in the HTML picker.
+        self.assertNotIn("token-one", page)
+        self.assertNotIn("token-two", page)
+        self.assertEqual(self.row()["status"], "error")
+        token = re.search(r'name="token" value="([^"]+)"', page).group(1)
+        self.assertIsNotNone(re.search(r'name="page_id" value="2"', page))
+
+        code, selected = oauth.select_facebook_page(self.conn, token, "2")
+        self.assertEqual(code, 200)
+        self.assertIn("Two", selected)
+        row = self.row()
+        self.assertEqual(row["status"], "connected")
+        self.assertEqual(row["external_id"], "2")
+        self.assertEqual(row["display_name"], "Two")
+        self.assertEqual(self.stored()["access_token"], "token-two")
+
+        again, _ = oauth.select_facebook_page(self.conn, token, "2")
+        self.assertEqual(again, 400)
+
+    @unittest.mock.patch("backend.oauth.exchange_code", return_value=USER_TOKEN)
+    @unittest.mock.patch("backend.oauth._facebook_pages", return_value=[])
+    def test_zero_pages_is_a_clear_error(self, _pages, _exchange):
+        code, page = oauth.complete(self.conn, {"state": self.state(), "code": "abc"})
+        self.assertEqual(code, 400)
+        self.assertIn("No Facebook Page", page)
+        self.assertEqual(self.row()["status"], "error")
+
+    def test_selection_token_expires(self):
+        token = oauth._remember_facebook_pages(
+            self.connection_id,
+            [{"page_id": "1", "name": "One", "username": "one", "access_token": "t"}],
+            self.USER_TOKEN,
+        )
+        with oauth._page_selection_lock:
+            oauth._PAGE_SELECTIONS[token]["created_at"] -= oauth.STATE_TTL_SECONDS + 1
+        code, page = oauth.select_facebook_page(self.conn, token, "1")
+        self.assertEqual(code, 400)
+        self.assertIn("expired", page.lower())
+
+    def test_selection_rejects_a_page_outside_the_authorization(self):
+        token = oauth._remember_facebook_pages(
+            self.connection_id,
+            [{"page_id": "1", "name": "One", "username": "one", "access_token": "t"}],
+            self.USER_TOKEN,
+        )
+        code, _ = oauth.select_facebook_page(self.conn, token, "999")
+        self.assertEqual(code, 400)
+        self.assertEqual(self.row()["status"], "not_connected")
+
+    @unittest.mock.patch(
+        "backend.oauth._extend_facebook_token",
+        return_value={**USER_TOKEN, "access_token": "user-new"},
+    )
+    @unittest.mock.patch(
+        "backend.oauth._facebook_pages",
+        return_value=[
+            {"page_id": "101", "name": "Acme Page", "username": "acmepage", "access_token": "page-token-new"}
+        ],
+    )
+    def test_refresh_renews_user_token_and_page_token(self, _pages, _extend):
+        oauth._save_token(
+            self.connection_id,
+            {
+                "access_token": "page-token-old",
+                "user_access_token": "user-old",
+                "page_id": "101",
+                "expires_at": None,
+            },
+        )
+        result = oauth.refresh(self.conn, self.connection_id)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["expires_at"])
+        stored = self.stored()
+        self.assertEqual(stored["access_token"], "page-token-new")
+        self.assertEqual(stored["user_access_token"], "user-new")
+        self.assertEqual(stored["page_id"], "101")
+        self.assertEqual(_extend.call_args[0][3]["access_token"], "user-old")
+
+    @unittest.mock.patch(
+        "backend.oauth._extend_facebook_token",
+        return_value={**USER_TOKEN, "access_token": "user-new"},
+    )
+    @unittest.mock.patch("backend.oauth._facebook_pages", return_value=[])
+    def test_refresh_fails_when_the_page_is_gone(self, _pages, _extend):
+        oauth._save_token(
+            self.connection_id,
+            {"access_token": "page-token", "user_access_token": "user-old", "page_id": "101"},
+        )
+        with self.assertRaises(oauth.OAuthError):
+            oauth.refresh(self.conn, self.connection_id)
+        self.assertEqual(self.row()["status"], "error")
 
 
 if __name__ == "__main__":

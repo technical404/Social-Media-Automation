@@ -350,6 +350,29 @@ class Handler(BaseHTTPRequestHandler):
                 ctype="text/html; charset=utf-8",
                 headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"},
             )
+        if path == "/api/oauth/facebook/select":
+            # One-time Page-selection token authorizes this page, like the OAuth state.
+            if not self._host_ok(allow_callback_host=True):
+                return self._err(403, "Bad host.")
+            if not self._origin_ok(allow_self=True):
+                return self._err(403, "This page is not allowed to use the local backend.")
+            params = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items() if v}
+            try:
+                code, page = oauth.select_facebook_page(
+                    CONN, str(params.get("token") or ""), str(params.get("page_id") or "")
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("Facebook Page selection failed")
+                code, page = 500, oauth.callback_page(
+                    False, "Unexpected error", "The local backend could not save the selected Page."
+                )
+            return self._send(
+                code,
+                None,
+                raw=page.encode("utf-8"),
+                ctype="text/html; charset=utf-8",
+                headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"},
+            )
         if path.startswith("/api/media/"):
             # Media elements cannot attach the session header. A signed-in session is
             # still required (cookie or one-time media session query parameter), only
@@ -407,6 +430,31 @@ class Handler(BaseHTTPRequestHandler):
                 log.exception("wordpress site selection failed")
                 code, page = 500, oauth.callback_page(
                     False, "Unexpected error", "The local backend could not select that WordPress.com site."
+                )
+            return self._send(
+                code,
+                None,
+                raw=page.encode("utf-8"),
+                ctype="text/html; charset=utf-8",
+                headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"},
+            )
+        if path == "/api/oauth/facebook/select":
+            # One-time Page-selection token authorizes this form; no session token.
+            if not self._host_ok(allow_callback_host=True):
+                return self._err(403, "Bad host.")
+            if not self._origin_ok(allow_self=True):
+                return self._err(403, "This page is not allowed to use the local backend.")
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            params = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "replace")).items() if v}
+            try:
+                code, page = oauth.select_facebook_page(
+                    CONN, str(params.get("token") or ""), str(params.get("page_id") or "")
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("facebook page selection failed")
+                code, page = 500, oauth.callback_page(
+                    False, "Unexpected error", "The local backend could not select that Facebook Page."
                 )
             return self._send(
                 code,

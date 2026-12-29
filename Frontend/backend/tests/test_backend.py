@@ -238,6 +238,16 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn(b"expired", page.lower())
 
+    def test_facebook_page_selection_accepts_its_own_origin(self):
+        # The Page picker form is served by the local backend, so its Origin is the
+        # backend host rather than the frontend dev server.
+        code, page = call(
+            "/api/oauth/facebook/select?token=unknown&page_id=1",
+            origin="http://127.0.0.1:8799",
+        )
+        self.assertEqual(code, 400)
+        self.assertIn(b"expired", page.lower())
+
     def test_wordpress_basic_test_and_connect_api(self):
         t = self.token
         call("/api/db/query", {"sql": "INSERT INTO clients(id,name) VALUES ('wp-api','WP API')", "params": []}, t)

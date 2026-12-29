@@ -185,7 +185,9 @@ export function ClientOAuth({ client }: { client: repo.Client }) {
           const handleDetail = conn
             ? info.platform === "wordpress"
               ? wpSite.replace(/^https?:\/\//, "").replace(/\/.*$/, "")
-              : `@${conn.handle}`
+              : conn.handle
+                ? `@${conn.handle}`
+                : ""
             : "";
           const detail =
             status === "connected"
